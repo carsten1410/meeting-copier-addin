@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Meeting Participants</title>
+
+    <!-- Office.js library -->
+    <script src="https://appsforoffice.microsoft.com/lib/1.1/hosted/office.js"></script>
+
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+            font-size: 13px;
+            color: #333;
+            padding: 16px;
+            background: #fafafa;
+        }
+
+        h2 {
+            font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 12px;
+            color: #0078d4;
+        }
+
+        #meeting-subject {
+            font-size: 14px;
+            font-weight: 600;
+            margin-bottom: 10px;
+            color: #222;
+        }
+
+        #attendee-list {
+            margin-bottom: 14px;
+        }
+
+        .company-group {
+            margin-bottom: 8px;
+            padding: 8px 10px;
+            background: #fff;
+            border: 1px solid #e1e1e1;
+            border-radius: 4px;
+        }
+
+        .company-name {
+            font-weight: 600;
+            color: #0078d4;
+        }
+
+        .attendee-names {
+            color: #555;
+            margin-top: 2px;
+        }
+
+        #output-preview {
+            background: #f3f3f3;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            padding: 10px;
+            margin-bottom: 12px;
+            font-family: "Segoe UI", monospace;
+            font-size: 12px;
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-height: 200px;
+            overflow-y: auto;
+        }
+
+        .btn {
+            display: inline-block;
+            padding: 8px 20px;
+            font-size: 13px;
+            font-weight: 600;
+            color: #fff;
+            background: #0078d4;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+
+        .btn:hover { background: #106ebe; }
+        .btn:active { background: #005a9e; }
+
+        .btn-secondary {
+            background: #fff;
+            color: #0078d4;
+            border: 1px solid #0078d4;
+        }
+
+        .btn-secondary:hover { background: #e8f0fe; }
+
+        #status-msg {
+            margin-top: 8px;
+            font-size: 12px;
+            color: #107c10;
+            min-height: 18px;
+        }
+
+        #error-msg {
+            margin-top: 8px;
+            font-size: 12px;
+            color: #d13438;
+            min-height: 18px;
+        }
+
+        .button-row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .separator {
+            height: 1px;
+            background: #e1e1e1;
+            margin: 14px 0;
+        }
+
+        #loading {
+            text-align: center;
+            padding: 40px 0;
+            color: #888;
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">Loading meeting data...</div>
+
+    <div id="content" style="display:none;">
+        <h2>Meeting Participants</h2>
+
+        <div id="meeting-subject"></div>
+
+        <div class="separator"></div>
+
+        <div id="attendee-list"></div>
+
+        <div class="separator"></div>
+
+        <label style="font-weight:600; font-size:12px; color:#666; display:block; margin-bottom:4px;">
+            Text to copy:
+        </label>
+        <div id="output-preview"></div>
+
+        <div class="button-row">
+            <button id="copyBtn" class="btn" onclick="copyToClipboard()">Copy to Clipboard</button>
+            <button id="refreshBtn" class="btn btn-secondary" onclick="loadAttendees()">Refresh</button>
+        </div>
+
+        <div id="status-msg"></div>
+        <div id="error-msg"></div>
+    </div>
+
+    <script>
+        // ============================================================
+        // Meeting Participants Copier - Outlook Web Add-in
+        // ============================================================
+
+        // Known second-level domains (for proper company extraction from
+        // domains like example.co.uk, example.com.au, etc.)
+        const SECOND_LEVEL_TLDS = [
+            "co", "com", "org", "net", "ac", "gov", "edu", "mil",
+            "sch", "nhs", "police", "mod", "or", "ne", "go", "gob"
+        ];
+
+        /**
+         * Extract a human-readable company name from an email domain.
+         * e.g. "john@acme-corp.com" -> "Acme-Corp"
+         *      "jane@example.co.uk" -> "Example"
+         */
+        function domainToCompany(domain) {
+            if (!domain) return "Unknown";
+            domain = domain.toLowerCase();
+
+            const parts = domain.split(".");
+            if (parts.length < 2) return capitalize(domain);
+
+            // Handle multi-part TLDs like .co.uk, .com.au
+            let companyPart = parts[parts.length - 2];
+            if (SECOND_LEVEL_TLDS.includes(companyPart) && parts.length >= 3) {
+                companyPart = parts[parts.length - 3];
+            }
+
+            return capitalize(companyPart);
+        }
+
+        function capitalize(str) {
+            return str.charAt(0).toUpperCase() + str.slice(1);
+        }
+
+        // ---- Office.js entry point ----
+
+        Office.onReady(function (info) {
+            if (info.host === Office.HostType.Outlook) {
+                loadAttendees();
+            } else {
+                showError("This add-in only works in Outlook.");
+            }
+        });
+
+        /**
+         * Read attendees from the current appointment and render output.
+         */
+        function loadAttendees() {
+            try {
+                var item = Office.context.mailbox.item;
+
+                if (!item) {
+                    showError("No meeting selected. Open a calendar event first.");
+                    return;
+                }
+
+                var subject = item.subject || "(No subject)";
+                var organizer = item.organizer; // EmailAddressDetails
+                var required = item.requiredAttendees || []; // EmailAddressDetails[]
+                var optional = item.optionalAttendees || []; // EmailAddressDetails[]
+
+                // Collect all participants
+                var allAttendees = [];
+
+                if (organizer) {
+                    allAttendees.push({
+                        name: organizer.displayName || organizer.emailAddress,
+                        email: organizer.emailAddress || "",
+                        role: "organizer"
+                    });
+                }
+
+                for (var i = 0; i < required.length; i++) {
+                    allAttendees.push({
+                        name: required[i].displayName || required[i].emailAddress,
+                        email: required[i].emailAddress || "",
+                        role: "required"
+                    });
+                }
+
+                for (var j = 0; j < optional.length; j++) {
+                    allAttendees.push({
+                        name: optional[j].displayName || optional[j].emailAddress,
+                        email: optional[j].emailAddress || "",
+                        role: "optional"
+                    });
+                }
+
+                // Deduplicate by email (organizer might also be in attendees)
+                var seen = {};
+                var unique = [];
+                for (var k = 0; k < allAttendees.length; k++) {
+                    var key = allAttendees[k].email.toLowerCase();
+                    if (!seen[key]) {
+                        seen[key] = true;
+                        unique.push(allAttendees[k]);
+                    }
+                }
+
+                // Group by company (email domain)
+                var grouped = {};
+                var companyOrder = [];
+                for (var m = 0; m < unique.length; m++) {
+                    var emailParts = unique[m].email.split("@");
+                    var domain = emailParts.length > 1 ? emailParts[1] : "unknown";
+                    var company = domainToCompany(domain);
+
+                    if (!grouped[company]) {
+                        grouped[company] = [];
+                        companyOrder.push(company);
+                    }
+                    grouped[company].push(unique[m].name);
+                }
+
+                // Build the formatted output string:
+                // "Meeting Subject: CompanyA (Name1, Name2), CompanyB (Name3)"
+                var parts = [];
+                for (var n = 0; n < companyOrder.length; n++) {
+                    var c = companyOrder[n];
+                    parts.push(c + " (" + grouped[c].join(", ") + ")");
+                }
+                var outputText = subject + ": " + parts.join(", ");
+
+                // ---- Render UI ----
+                document.getElementById("loading").style.display = "none";
+                document.getElementById("content").style.display = "block";
+
+                document.getElementById("meeting-subject").textContent = subject;
+
+                // Render structured attendee list
+                var listHtml = "";
+                for (var p = 0; p < companyOrder.length; p++) {
+                    var co = companyOrder[p];
+                    listHtml +=
+                        '<div class="company-group">' +
+                        '  <div class="company-name">' + escapeHtml(co) + '</div>' +
+                        '  <div class="attendee-names">' + escapeHtml(grouped[co].join(", ")) + '</div>' +
+                        '</div>';
+                }
+                document.getElementById("attendee-list").innerHTML = listHtml;
+
+                // Show copyable text
+                document.getElementById("output-preview").textContent = outputText;
+
+                clearMessages();
+            } catch (err) {
+                showError("Error reading meeting: " + err.message);
+            }
+        }
+
+        /**
+         * Copy the formatted text to the clipboard.
+         */
+        function copyToClipboard() {
+            var text = document.getElementById("output-preview").textContent;
+            if (!text) {
+                showError("Nothing to copy.");
+                return;
+            }
+
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(
+                    function () {
+                        showStatus("Copied to clipboard!");
+                    },
+                    function (err) {
+                        // Fallback for clipboard permission issues
+                        fallbackCopy(text);
+                    }
+                );
+            } else {
+                fallbackCopy(text);
+            }
+        }
+
+        /**
+         * Fallback copy method using a temporary textarea.
+         */
+        function fallbackCopy(text) {
+            var textarea = document.createElement("textarea");
+            textarea.value = text;
+            textarea.style.position = "fixed";
+            textarea.style.left = "-9999px";
+            document.body.appendChild(textarea);
+            textarea.select();
+            try {
+                document.execCommand("copy");
+                showStatus("Copied to clipboard!");
+            } catch (e) {
+                showError("Could not copy. Please select the text above and copy manually (Ctrl+C).");
+            }
+            document.body.removeChild(textarea);
+        }
+
+        function escapeHtml(str) {
+            var div = document.createElement("div");
+            div.textContent = str;
+            return div.innerHTML;
+        }
+
+        function showStatus(msg) {
+            document.getElementById("status-msg").textContent = msg;
+            document.getElementById("error-msg").textContent = "";
+            setTimeout(function () {
+                document.getElementById("status-msg").textContent = "";
+            }, 3000);
+        }
+
+        function showError(msg) {
+            document.getElementById("error-msg").textContent = msg;
+            document.getElementById("status-msg").textContent = "";
+            document.getElementById("loading").style.display = "none";
+            document.getElementById("content").style.display = "block";
+        }
+
+        function clearMessages() {
+            document.getElementById("status-msg").textContent = "";
+            document.getElementById("error-msg").textContent = "";
+        }
+    </script>
+</body>
+</html>
